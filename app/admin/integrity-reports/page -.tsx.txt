@@ -1,0 +1,1140 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { CalendarDays, Search } from "lucide-react";
+import * as XLSX from "xlsx-js-style";
+import { supabase } from "@/lib/supabase/client";
+
+type Filters = {
+  dateFrom: string;
+  dateTo: string;
+  baCodes: string[];
+  resourceType: "ALL" | "TMR" | "BA";
+};
+
+export default function IntegrityReportsPage() {
+  const today = useMemo(() => {
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = `${now.getMonth() + 1}`.padStart(2, "0");
+    const day = `${now.getDate()}`.padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }, []);
+
+  const [filters, setFilters] = useState<Filters>({
+    dateFrom: today,
+    dateTo: today,
+    baCodes: [],
+    resourceType: "ALL",
+  });
+
+  const [allowedResourceType, setAllowedResourceType] =
+    useState<"ALL" | "TMR" | "BA">("ALL");
+
+  const [allBaOptions, setAllBaOptions] = useState<string[]>([]);
+  const [downloading, setDownloading] = useState(false);
+
+  useEffect(() => {
+    const savedAccess =
+      typeof window !== "undefined"
+        ? sessionStorage.getItem("admin_resource_type_access")
+        : null;
+
+    const nextAccess =
+      savedAccess === "TMR" || savedAccess === "BA" || savedAccess === "ALL"
+        ? savedAccess
+        : "ALL";
+
+    setAllowedResourceType(nextAccess);
+
+    setFilters((prev) => ({
+      ...prev,
+      resourceType: nextAccess === "ALL" ? prev.resourceType : nextAccess,
+      baCodes: nextAccess === "ALL" ? prev.baCodes : [],
+    }));
+  }, []);
+
+  useEffect(() => {
+    async function loadBACodes() {
+      const { data, error } = await supabase
+        .from("full_master_export")
+        .select("ba_code")
+        .not("ba_code", "is", null)
+        .limit(10000);
+
+      if (error) {
+        console.error("Failed to load BA codes:", error);
+        setAllBaOptions([]);
+        return;
+      }
+
+      const options = Array.from(
+        new Set((data ?? []).map((item) => item.ba_code?.trim()).filter(Boolean))
+      ).sort((a, b) =>
+        a.localeCompare(b, undefined, {
+          numeric: true,
+          sensitivity: "base",
+        })
+      ) as string[];
+
+      setAllBaOptions(options);
+    }
+
+    void loadBACodes();
+  }, []);
+
+  const filteredBaOptions = useMemo(() => {
+    if (filters.resourceType === "ALL") return allBaOptions;
+
+    return allBaOptions.filter((code) =>
+      code.toUpperCase().startsWith(filters.resourceType)
+    );
+  }, [allBaOptions, filters.resourceType]);
+
+  function resetFilters() {
+    setFilters({
+      dateFrom: today,
+      dateTo: today,
+      baCodes: [],
+      resourceType: allowedResourceType === "ALL" ? "ALL" : allowedResourceType,
+    });
+  }
+
+  async function handleDownloadReport() {
+    setDownloading(true);
+
+    try {
+      let query = supabase
+        .from("full_master_export")
+        .select("*")
+        .order("record_date", { ascending: true });
+
+      if (filters.dateFrom) query = query.gte("record_date", filters.dateFrom);
+      if (filters.dateTo) query = query.lte("record_date", filters.dateTo);
+
+      if (filters.resourceType !== "ALL") {
+        query = query.eq("resource_type", filters.resourceType);
+      }
+
+      if (filters.baCodes.length > 0) {
+        query = query.in("ba_code", filters.baCodes);
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+
+      const rows = data || [];
+
+      if (rows.length === 0) {
+        alert("No data found.");
+        return;
+      }
+
+      const totalContacts = rows.length;
+
+      const called = rows.filter((r) => r.latest_call_status === "Called").length;
+
+      const verified = rows.filter(
+        (r) =>
+          r.latest_call_status === "Called" &&
+          r.latest_verification_status === "Verified"
+      ).length;
+
+      const percentText = (part: number, whole: number, digits = 1) =>
+        whole > 0 ? `${((part / whole) * 100).toFixed(digits)}%` : "0%";
+
+      const normalizeText = (value?: string | null) =>
+        (value || "").trim().toLowerCase();
+
+      const isAnsweredCall = (r: any) =>
+        r.latest_call_status === "Called" &&
+        normalizeText(r.latest_dialing_result) === "answered";
+
+      const notAnsweredRows = rows.filter(
+        (r) => r.latest_call_status === "Called" && !isAnsweredCall(r)
+      );
+
+      const answeredRows = rows.filter((r) => isAnsweredCall(r));
+
+      const notAnsweredBreakdown = [
+        {
+          label: "Power Off / Out of Range",
+          count: notAnsweredRows.filter(
+            (r) =>
+              normalizeText(r.latest_dialing_result) ===
+              "not responding (power off/out of range)"
+          ).length,
+        },
+        {
+          label: "Ringing but No Answer",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "ringing but no answer"
+          ).length,
+        },
+        {
+          label: "Invalid Number",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "invalid number"
+          ).length,
+        },
+        {
+          label: "Not Available",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "not available"
+          ).length,
+        },
+        {
+          label: "Hangup",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "hangup"
+          ).length,
+        },
+        {
+          label: "Call Again",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "call again"
+          ).length,
+        },
+        {
+          label: "Not Interested",
+          count: notAnsweredRows.filter(
+            (r) => normalizeText(r.latest_dialing_result) === "not interested"
+          ).length,
+        },
+      ];
+
+      const knownNotAnswered = notAnsweredBreakdown.reduce(
+        (sum, item) => sum + item.count,
+        0
+      );
+
+      notAnsweredBreakdown.push({
+        label: "Other",
+        count: Math.max(notAnsweredRows.length - knownNotAnswered, 0),
+      });
+
+      const answeredBreakdown = [
+        {
+          label: "Verified",
+          count: answeredRows.filter(
+            (r) => r.latest_verification_status === "Verified"
+          ).length,
+        },
+        {
+          label: "Pack Sale No",
+          count: answeredRows.filter((r) => r.latest_pack_sale_done === false)
+            .length,
+        },
+        {
+          label: "Respondent Not Verified",
+          count: answeredRows.filter((r) => r.latest_respondent_verified === false)
+            .length,
+        },
+        {
+          label: "Not Smoker",
+          count: answeredRows.filter((r) => r.latest_is_smoker === false).length,
+        },
+        {
+          label: "BA Intercepted No",
+          count: answeredRows.filter((r) => r.latest_ba_intercepted === false)
+            .length,
+        },
+      ];
+
+      const knownAnsweredIssues = answeredBreakdown.reduce(
+        (sum, item) => sum + item.count,
+        0
+      );
+
+      answeredBreakdown.push({
+        label: "Other Answered Issues",
+        count: Math.max(answeredRows.length - knownAnsweredIssues, 0),
+      });
+
+      const calledPercent = percentText(called, totalContacts, 1);
+      const integrityPercent = percentText(verified, called, 1);
+
+      const dateLine =
+        filters.dateFrom === filters.dateTo
+          ? `Dated : ${filters.dateTo}`
+          : `Dated : From ${filters.dateFrom} To ${filters.dateTo}`;
+
+      const notAnsweredTotal = notAnsweredRows.length;
+      const answeredTotal = answeredRows.length;
+
+      const summaryData: any[][] = [
+        ["Integrity Report Summary", "", "", "", "", "", "", ""],
+        [dateLine, "", "", "", "", "", "", ""],
+        ["", "", "", "", "", "", "", ""],
+        [
+          "Total Productive Contacts",
+          "",
+          "Total Called",
+          "",
+          "Called %age",
+          "",
+          "Verified Contacts",
+          "Integrity %age",
+        ],
+        [
+          totalContacts,
+          "",
+          called,
+          "",
+          calledPercent,
+          "",
+          verified,
+          integrityPercent,
+        ],
+        ["", "", "", "", "", "", "", ""],
+        [
+          "Not Answered Breakdown",
+          notAnsweredTotal,
+          percentText(notAnsweredTotal, called, 1),
+          "",
+          "Answered Breakdown",
+          answeredTotal,
+          percentText(answeredTotal, called, 1),
+          "",
+        ],
+        ["", "", "", "", "", "", "", ""],
+      ];
+
+      const maxRows = Math.max(notAnsweredBreakdown.length, answeredBreakdown.length);
+
+      for (let i = 0; i < maxRows; i++) {
+        const notAnsweredItem = notAnsweredBreakdown[i] || { label: "", count: 0 };
+        const answeredItem = answeredBreakdown[i] || null;
+
+summaryData.push([
+  notAnsweredItem.label,
+  notAnsweredItem.count,
+  percentText(notAnsweredItem.count, called, 1),
+  "",
+  answeredItem ? answeredItem.label : "",
+  answeredItem ? answeredItem.count : "",
+  answeredItem ? percentText(answeredItem.count, called, 1) : "",
+  "",
+]);      }
+
+const summarySheet = XLSX.utils.aoa_to_sheet(summaryData);
+
+summarySheet["!cols"] = [
+  { wch: 34 },
+  { wch: 12 },
+  { wch: 14 },
+  { wch: 5 },
+  { wch: 34 },
+  { wch: 12 },
+  { wch: 14 },
+  { wch: 16 },
+];
+
+summarySheet["!rows"] = [
+  { hpt: 34 },
+  { hpt: 28 },
+  { hpt: 12 },
+  { hpt: 36 },
+  { hpt: 44 },
+  { hpt: 12 },
+  { hpt: 34 },
+  { hpt: 12 },
+  ...Array(maxRows).fill({ hpt: 42 }),
+];
+
+summarySheet["!merges"] = [
+  { s: { r: 0, c: 0 }, e: { r: 0, c: 7 } },
+  { s: { r: 1, c: 0 }, e: { r: 1, c: 7 } },
+  { s: { r: 3, c: 0 }, e: { r: 3, c: 1 } },
+  { s: { r: 3, c: 2 }, e: { r: 3, c: 3 } },
+  { s: { r: 3, c: 4 }, e: { r: 3, c: 5 } },
+  { s: { r: 4, c: 0 }, e: { r: 4, c: 1 } },
+  { s: { r: 4, c: 2 }, e: { r: 4, c: 3 } },
+  { s: { r: 4, c: 4 }, e: { r: 4, c: 5 } },
+];
+
+const border = {
+  top: { style: "thin", color: { rgb: "D6E3F3" } },
+  bottom: { style: "thin", color: { rgb: "D6E3F3" } },
+  left: { style: "thin", color: { rgb: "D6E3F3" } },
+  right: { style: "thin", color: { rgb: "D6E3F3" } },
+};
+
+const darkBlue = "1F4E78";
+const lightBlue = "EAF4FB";
+const veryLightBlue = "F7FBFF";
+const cardFill = "F8FBFF";
+const navyText = "002060";
+const greenText = "008000";
+
+for (let r = 0; r < summaryData.length; r++) {
+  for (let c = 0; c < 8; c++) {
+    const cellRef = XLSX.utils.encode_cell({ r, c });
+
+    if (!summarySheet[cellRef]) {
+      summarySheet[cellRef] = { t: "s", v: "" };
+    }
+
+    summarySheet[cellRef].s = {
+      border,
+      fill: { fgColor: { rgb: "FFFFFF" } },
+      font: { sz: 11, color: { rgb: navyText } },
+      alignment: {
+        vertical: "center",
+        horizontal: "center",
+        wrapText: true,
+      },
+    };
+  }
+}
+
+summarySheet["A1"].s = {
+  border,
+  fill: { fgColor: { rgb: darkBlue } },
+  font: { bold: true, sz: 18, color: { rgb: "FFFFFF" } },
+  alignment: { horizontal: "center", vertical: "center" },
+};
+
+summarySheet["A2"].s = {
+  border,
+  fill: { fgColor: { rgb: lightBlue } },
+  font: { bold: true, sz: 12, color: { rgb: "000000" } },
+  alignment: { horizontal: "center", vertical: "center" },
+};
+
+["A4", "C4", "E4", "G4", "H4"].forEach((cell) => {
+  summarySheet[cell].s = {
+    border,
+    fill: { fgColor: { rgb: veryLightBlue } },
+    font: { bold: true, sz: 11, color: { rgb: "244062" } },
+    alignment: { horizontal: "center", vertical: "center", wrapText: true },
+  };
+});
+
+["A5", "C5", "E5", "G5", "H5"].forEach((cell) => {
+  summarySheet[cell].s = {
+    border,
+    fill: { fgColor: { rgb: "FFFFFF" } },
+    font: {
+      bold: true,
+      sz: 18,
+      color: { rgb: cell === "G5" ? greenText : navyText },
+    },
+    alignment: { horizontal: "center", vertical: "center" },
+  };
+});
+
+["A7", "B7", "C7", "E7", "F7", "G7"].forEach((cell) => {
+  summarySheet[cell].s = {
+    border,
+    fill: { fgColor: { rgb: "FFFFFF" } },
+    font: { bold: true, sz: 13, color: { rgb: navyText } },
+    alignment: { horizontal: "center", vertical: "center", wrapText: true },
+  };
+});
+
+["A7", "E7"].forEach((cell) => {
+  summarySheet[cell].s.alignment.horizontal = "left";
+});
+
+for (let r = 8; r < summaryData.length; r++) {
+  ["A", "B", "C", "E", "F", "G"].forEach((col) => {
+    const cell = `${col}${r + 1}`;
+
+    if (!summarySheet[cell]) return;
+
+    summarySheet[cell].s = {
+      border,
+      fill: { fgColor: { rgb: cardFill } },
+      font: {
+        bold: col === "A" || col === "E" || col === "B" || col === "F",
+        sz: col === "B" || col === "F" ? 16 : 11,
+        color: { rgb: navyText },
+      },
+      alignment: {
+        horizontal: col === "A" || col === "E" ? "left" : "center",
+        vertical: "center",
+        wrapText: true,
+      },
+    };
+  });
+}
+
+summarySheet["G5"].s.font.color = { rgb: greenText };
+summarySheet["G5"].s.font.bold = true;
+
+summarySheet["!freeze"] = {
+  xSplit: 0,
+  ySplit: 2,
+};
+      // ================= BA WISE PIVOT STYLE REPORT =================
+
+const baMap = new Map<string, any>();
+
+rows.forEach((r) => {
+  const ba = r.ba_code || "Unknown";
+
+  if (!baMap.has(ba)) {
+    baMap.set(ba, {
+      "BA Code": ba,
+      "Total Contacts": 0,
+      "Total Called": 0,
+      "Answered Call": 0,
+      "Not Answered": 0,
+      "Verified": 0,
+      "Respondent Not Verified": 0,
+      "Not A Smoker": 0,
+      "Not Intercepted": 0,
+      "Incomplete Answer": 0,
+      "Duplicate Consumer": 0,
+      "Hang up": 0,
+      "Invalid Number": 0,
+      "Not Available": 0,
+      "Not Interested": 0,
+      "Number off": 0,
+      "No Answer": 0,
+      "Pack Sale Verified": 0,
+      "Integrity %": "0%",
+    });
+  }
+
+  const item = baMap.get(ba);
+
+  item["Total Contacts"] += 1;
+
+  if (r.latest_call_status === "Called") {
+    item["Total Called"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Answered") {
+    item["Answered Call"] += 1;
+  }
+
+  if (
+    r.latest_call_status === "Called" &&
+    r.latest_dialing_result !== "Answered"
+  ) {
+    item["Not Answered"] += 1;
+  }
+
+  if (r.latest_verification_status === "Verified") {
+    item["Verified"] += 1;
+  }
+
+  if (r.latest_respondent_verified === false) {
+    item["Respondent Not Verified"] += 1;
+  }
+
+  if (r.latest_is_smoker === false) {
+    item["Not A Smoker"] += 1;
+  }
+
+  if (r.latest_ba_intercepted === false) {
+    item["Not Intercepted"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Incomplete Answer") {
+    item["Incomplete Answer"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Duplicate Consumer") {
+    item["Duplicate Consumer"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Hang up") {
+    item["Hang up"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Invalid Number") {
+    item["Invalid Number"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Not Available") {
+    item["Not Available"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Not Interested") {
+    item["Not Interested"] += 1;
+  }
+
+  if (r.latest_dialing_result === "Number off") {
+    item["Number off"] += 1;
+  }
+
+  if (r.latest_dialing_result === "No Answer") {
+    item["No Answer"] += 1;
+  }
+
+  if (r.latest_pack_sale_done === true) {
+    item["Pack Sale Verified"] += 1;
+  }
+});
+
+const baRows = Array.from(baMap.values()).map((r) => ({
+  ...r,
+  "Integrity %":
+    r["Total Called"] > 0
+      ? `${((r["Verified"] / r["Total Called"]) * 100).toFixed(1)}%`
+      : "0%",
+}));
+
+const baSheet = XLSX.utils.json_to_sheet(baRows);
+
+// ================= BA & DATE WISE REPORT =================
+
+const baDateMap = new Map<string, any>();
+
+rows.forEach((r) => {
+  const date = r.record_date || "Unknown";
+  const ba = r.ba_code || "Unknown";
+  const key = `${date}__${ba}`;
+
+  if (!baDateMap.has(key)) {
+    baDateMap.set(key, {
+      Date: date,
+      "BA Code": ba,
+      "Total Contacts": 0,
+      "Total Called": 0,
+      "Answered Call": 0,
+      "Not Answered": 0,
+      Verified: 0,
+      "Respondent Not Verified": 0,
+      "Not A Smoker": 0,
+      "Not Intercepted": 0,
+      "Incomplete Answer": 0,
+      "Duplicate Consumer": 0,
+      "Hang up": 0,
+      "Invalid Number": 0,
+      "Not Available": 0,
+      "Not Interested": 0,
+      "Number off": 0,
+      "No Answer": 0,
+      "Pack Sale Verified": 0,
+      "Integrity %": "0%",
+    });
+  }
+
+  const item = baDateMap.get(key);
+
+  item["Total Contacts"] += 1;
+
+  if (r.latest_call_status === "Called") item["Total Called"] += 1;
+  if (r.latest_dialing_result === "Answered") item["Answered Call"] += 1;
+
+  if (
+    r.latest_call_status === "Called" &&
+    r.latest_dialing_result !== "Answered"
+  ) {
+    item["Not Answered"] += 1;
+  }
+
+  if (r.latest_verification_status === "Verified") item.Verified += 1;
+  if (r.latest_respondent_verified === false) item["Respondent Not Verified"] += 1;
+  if (r.latest_is_smoker === false) item["Not A Smoker"] += 1;
+  if (r.latest_ba_intercepted === false) item["Not Intercepted"] += 1;
+  if (r.latest_dialing_result === "Incomplete Answer") item["Incomplete Answer"] += 1;
+  if (r.latest_dialing_result === "Duplicate Consumer") item["Duplicate Consumer"] += 1;
+  if (r.latest_dialing_result === "Hang up") item["Hang up"] += 1;
+  if (r.latest_dialing_result === "Invalid Number") item["Invalid Number"] += 1;
+  if (r.latest_dialing_result === "Not Available") item["Not Available"] += 1;
+  if (r.latest_dialing_result === "Not Interested") item["Not Interested"] += 1;
+  if (r.latest_dialing_result === "Number off") item["Number off"] += 1;
+  if (r.latest_dialing_result === "No Answer") item["No Answer"] += 1;
+  if (r.latest_pack_sale_done === true) item["Pack Sale Verified"] += 1;
+});
+
+const baDateRows = Array.from(baDateMap.values()).map((r) => ({
+  ...r,
+  "Integrity %":
+    r["Total Called"] > 0
+      ? `${((r.Verified / r["Total Called"]) * 100).toFixed(1)}%`
+      : "0%",
+}));
+
+const baDateSheet = XLSX.utils.json_to_sheet(baDateRows);
+
+baDateSheet["!autofilter"] = {
+  ref: `A1:T${baDateRows.length + 1}`,
+};
+
+baDateSheet["!freeze"] = {
+  xSplit: 0,
+  ySplit: 1,
+};
+
+baDateSheet["!cols"] = [
+  { wch: 14 },
+  { wch: 14 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 12 },
+  { wch: 24 },
+  { wch: 16 },
+  { wch: 18 },
+  { wch: 18 },
+  { wch: 20 },
+  { wch: 12 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 14 },
+  { wch: 14 },
+  { wch: 18 },
+  { wch: 14 },
+];
+
+const baDateRange = XLSX.utils.decode_range(baDateSheet["!ref"] || "A1:A1");
+
+for (let R = baDateRange.s.r; R <= baDateRange.e.r; R++) {
+  for (let C = baDateRange.s.c; C <= baDateRange.e.c; C++) {
+    const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
+    if (!baDateSheet[cellRef]) continue;
+
+    baDateSheet[cellRef].s = {
+      border,
+      alignment: {
+        vertical: "center",
+        horizontal: R === 0 ? "center" : C <= 1 ? "left" : "center",
+      },
+      font: {
+        bold: R === 0,
+        color: { rgb: R === 0 ? "FFFFFF" : "000000" },
+      },
+      fill: {
+        fgColor: { rgb: R === 0 ? "1F4E78" : "FFFFFF" },
+      },
+    };
+  }
+}
+
+baSheet["!autofilter"] = {
+  ref: `A1:S${baRows.length + 1}`,
+};
+
+baSheet["!freeze"] = {
+  xSplit: 0,
+  ySplit: 1,
+};
+
+baSheet["!cols"] = [
+  { wch: 14 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 12 },
+  { wch: 24 },
+  { wch: 16 },
+  { wch: 18 },
+  { wch: 18 },
+  { wch: 20 },
+  { wch: 12 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 16 },
+  { wch: 14 },
+  { wch: 14 },
+  { wch: 18 },
+  { wch: 14 },
+];
+
+const baRange = XLSX.utils.decode_range(baSheet["!ref"] || "A1:A1");
+
+for (let R = baRange.s.r; R <= baRange.e.r; R++) {
+  for (let C = baRange.s.c; C <= baRange.e.c; C++) {
+    const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
+    if (!baSheet[cellRef]) continue;
+
+    baSheet[cellRef].s = {
+      border,
+      alignment: {
+        vertical: "center",
+        horizontal: R === 0 ? "center" : C === 0 ? "left" : "center",
+      },
+      font: {
+        bold: R === 0,
+        color: { rgb: R === 0 ? "FFFFFF" : "000000" },
+      },
+      fill: {
+        fgColor: { rgb: R === 0 ? "1F4E78" : "FFFFFF" },
+      },
+    };
+  }
+}
+
+const rawRows = rows.map((r) => ({
+  "Record Date": r.record_date,
+  "BA Code": r.ba_code,
+  "Resource Type": r.resource_type,
+  "Customer Name": r.customer_name,
+  "Contact Number": r.contact_number,
+  "Current Brand": r.current_brand,
+  "Call Status": r.latest_call_status,
+  "Dialing Result": r.latest_dialing_result,
+  "Verification Status": r.latest_verification_status,
+  "Respondent Verified": r.latest_respondent_verified,
+  "Is Smoker": r.latest_is_smoker,
+  "Current Smoke Brand": r.latest_current_smoke_brand,
+  "BA Intercepted": r.latest_ba_intercepted,
+  "Stick Trial": r.latest_stick_trial,
+  "Previous Brand Used": r.latest_previous_brand_used,
+  "BA Told About Brand": r.latest_ba_told_about_brand,
+  "Pack Sale Done": r.latest_pack_sale_done,
+  "Lighter Given": r.latest_lighter_given,
+  "Remarks": r.latest_remarks,
+}));
+
+const rawSheet = XLSX.utils.json_to_sheet(rawRows);
+
+rawSheet["!autofilter"] = {
+  ref: `A1:X${rawRows.length + 1}`,
+};
+
+rawSheet["!freeze"] = {
+  xSplit: 0,
+  ySplit: 1,
+};
+
+rawSheet["!cols"] = [
+  { wch: 14 },
+  { wch: 12 },
+  { wch: 14 },
+  { wch: 24 },
+  { wch: 16 },
+  { wch: 18 },
+  { wch: 16 },
+  { wch: 24 },
+  { wch: 20 },
+  { wch: 20 },
+  { wch: 12 },
+  { wch: 22 },
+  { wch: 18 },
+  { wch: 14 },
+  { wch: 20 },
+  { wch: 22 },
+  { wch: 18 },
+  { wch: 14 },
+  { wch: 35 },
+];
+
+const rawRange = XLSX.utils.decode_range(rawSheet["!ref"] || "A1:A1");
+
+for (let R = rawRange.s.r; R <= rawRange.e.r; R++) {
+  for (let C = rawRange.s.c; C <= rawRange.e.c; C++) {
+    const cellRef = XLSX.utils.encode_cell({ r: R, c: C });
+    if (!rawSheet[cellRef]) continue;
+
+    rawSheet[cellRef].s = {
+      border,
+      alignment: {
+        vertical: "center",
+        horizontal: R === 0 ? "center" : "left",
+        wrapText: true,
+      },
+      font: {
+        bold: R === 0,
+        color: { rgb: R === 0 ? "FFFFFF" : "000000" },
+      },
+      fill: {
+        fgColor: { rgb: R === 0 ? "1F4E78" : "FFFFFF" },
+      },
+    };
+  }
+}
+
+      const wb = XLSX.utils.book_new();
+
+XLSX.utils.book_append_sheet(wb, summarySheet, "Summary");
+XLSX.utils.book_append_sheet(wb, baSheet, "BA Wise Report");
+XLSX.utils.book_append_sheet(wb, baDateSheet, "BA & Date Wise");
+XLSX.utils.book_append_sheet(wb, rawSheet, "Raw Data");
+
+      wb.Workbook = {
+Sheets: [
+  { name: "Summary", Hidden: 0 },
+  { name: "BA Wise Report", Hidden: 0 },
+  { name: "BA & Date Wise", Hidden: 0 },
+  { name: "Raw Data", Hidden: 1 },
+],
+      };
+
+      XLSX.writeFile(
+        wb,
+        `BA Integrity Report from ${filters.dateFrom} to ${filters.dateTo}.xlsx`
+      );
+    } catch (err) {
+      console.error(err);
+      alert("Download failed");
+    } finally {
+      setDownloading(false);
+    }
+  }
+
+  return (
+    <div className="min-h-screen space-y-6 bg-slate-50 px-1 py-3">
+      <section className="rounded-3xl border border-slate-200 bg-white/95 p-5 shadow-sm backdrop-blur">
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          Integrity Reports
+        </h1>
+        <p className="mt-1 text-sm font-medium text-slate-500">
+          Generate Excel reports with Summary, BA-wise analysis and raw data.
+        </p>
+      </section>
+
+      <section className="rounded-3xl border border-slate-200 bg-white/95 p-5 shadow-sm backdrop-blur">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
+          <div>
+            <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
+              Date From
+            </label>
+            <div className="relative">
+              <CalendarDays className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <input
+                type="date"
+                value={filters.dateFrom}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, dateFrom: e.target.value }))
+                }
+                className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-3 text-sm text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
+              Date To
+            </label>
+            <div className="relative">
+              <CalendarDays className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <input
+                type="date"
+                value={filters.dateTo}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, dateTo: e.target.value }))
+                }
+                className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-2.5 pl-9 pr-3 text-sm text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
+              Resource Type
+            </label>
+            <select
+              value={filters.resourceType}
+              disabled={allowedResourceType !== "ALL"}
+              onChange={(e) =>
+                setFilters((prev) => ({
+                  ...prev,
+                  resourceType: e.target.value as "ALL" | "TMR" | "BA",
+                  baCodes: [],
+                }))
+              }
+              className={`h-[46px] w-full rounded-2xl border border-slate-200 bg-slate-50 px-3 text-sm text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100 ${
+                allowedResourceType !== "ALL"
+                  ? "cursor-not-allowed opacity-70"
+                  : ""
+              }`}
+            >
+              {allowedResourceType === "ALL" ? (
+                <>
+                  <option value="ALL">All Resources</option>
+                  <option value="TMR">TMR</option>
+                  <option value="BA">BA</option>
+                </>
+              ) : (
+                <option value={allowedResourceType}>{allowedResourceType}</option>
+              )}
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.04em] text-slate-500">
+              BA Code
+            </label>
+            <MultiSelectBA
+              options={filteredBaOptions}
+              selected={filters.baCodes}
+              onChange={(next) =>
+                setFilters((prev) => ({ ...prev, baCodes: next }))
+              }
+            />
+          </div>
+
+          <div className="flex flex-col justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void handleDownloadReport()}
+              disabled={downloading}
+              className="h-[46px] w-full rounded-2xl bg-black px-4 text-sm font-semibold text-white transition hover:opacity-90 disabled:cursor-wait disabled:opacity-70"
+            >
+              {downloading ? "Preparing..." : "Download Report"}
+            </button>
+
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="h-[46px] w-full rounded-2xl border border-slate-200 bg-white px-4 text-sm font-semibold text-slate-700 transition hover:bg-slate-50"
+            >
+              Reset Filters
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+type MultiSelectBAProps = {
+  options: string[];
+  selected: string[];
+  onChange: (value: string[]) => void;
+};
+
+function MultiSelectBA({ options, selected, onChange }: MultiSelectBAProps) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (!wrapperRef.current) return;
+      if (!wrapperRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const filteredOptions = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return options;
+    return options.filter((option) => option.toLowerCase().includes(query));
+  }, [options, search]);
+
+  const allSelected = options.length > 0 && selected.length === options.length;
+
+  const buttonLabel = useMemo(() => {
+    if (selected.length === 0) return "All BAs";
+    if (allSelected) return "All BAs selected";
+    if (selected.length === 1) return selected[0];
+    return `${selected.length} BA Codes selected`;
+  }, [selected, allSelected]);
+
+  function toggleOption(option: string) {
+    if (selected.includes(option)) {
+      onChange(selected.filter((item) => item !== option));
+    } else {
+      onChange([...selected, option]);
+    }
+  }
+
+  function toggleAll() {
+    if (allSelected) {
+      onChange([]);
+    } else {
+      onChange(options);
+    }
+  }
+
+  function clearOne(option: string) {
+    onChange(selected.filter((item) => item !== option));
+  }
+
+  return (
+    <div className="relative" ref={wrapperRef}>
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex h-[46px] w-full items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-3 text-left text-sm text-slate-700 outline-none transition focus:border-blue-400 focus:bg-white focus:ring-2 focus:ring-blue-100"
+      >
+        <span className="truncate text-gray-700">{buttonLabel}</span>
+        <div className="ml-3 flex items-center gap-2">
+          {selected.length > 0 ? (
+            <span className="text-xs text-gray-500">{selected.length}</span>
+          ) : null}
+          <Search className="h-4 w-4 text-gray-500" />
+        </div>
+      </button>
+
+      {open ? (
+        <div className="absolute z-20 mt-2 w-full rounded-xl border bg-white p-2 shadow-lg">
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search BA code..."
+              className="w-full rounded-lg border py-2 pl-9 pr-3 text-sm outline-none"
+            />
+          </div>
+
+          <label className="mb-2 flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium hover:bg-gray-50">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={toggleAll}
+              className="h-4 w-4 rounded border-gray-300"
+            />
+            <span>Select All BAs</span>
+          </label>
+
+          {selected.length > 0 ? (
+            <div className="mb-2 max-h-20 overflow-y-auto rounded-lg border bg-gray-50 p-2">
+              <div className="flex flex-wrap gap-2">
+                {selected.map((item) => (
+                  <span
+                    key={item}
+                    className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-1 text-xs text-gray-700"
+                  >
+                    {item}
+                    <button
+                      type="button"
+                      onClick={() => clearOne(item)}
+                      className="text-gray-500 hover:text-gray-700"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="max-h-56 overflow-y-auto">
+            {filteredOptions.length === 0 ? (
+              <div className="px-3 py-2 text-sm text-gray-500">
+                No BA code found
+              </div>
+            ) : (
+              filteredOptions.map((option) => {
+                const checked = selected.includes(option);
+
+                return (
+                  <label
+                    key={option}
+                    className="flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm hover:bg-gray-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleOption(option)}
+                      className="h-4 w-4 rounded border-gray-300"
+                    />
+                    <span>{option}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -1,0 +1,785 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CalendarDays,
+  ChevronDown,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
+import { supabase } from "@/lib/supabase/client";
+import CallLogModal from "@/components/CallLogModal";
+
+type ContactRow = {
+  id: number;
+  customer_name: string | null;
+  contact_number: string | null;
+  ba_code: string | null;
+  record_date: string | null;
+  assigned_to?: string | null;
+
+  latest_call_status: "Called" | "Not Called" | null;
+  latest_verification_status: "Verified" | "Not Verified" | null;
+  latest_dialing_result: string | null;
+  latest_respondent_verified: boolean | null;
+  latest_is_smoker: boolean | null;
+  latest_current_smoke_brand: string | null;
+  latest_ba_intercepted: boolean | null;
+  latest_previous_brand_used: string | null;
+  latest_ba_told_about_brand: boolean | null;
+  latest_pack_sale_done: boolean | null;
+  latest_remarks: string | null;
+  latest_call_at: string | null;
+  latest_called_by: string | null;
+
+  call_attempts: number;
+};
+
+type SavePayload = {
+  contact_id: number;
+  call_status: "Called" | "Not Called";
+  verification_status: "Verified" | "Not Verified" | null;
+  dialing_result: string | null;
+  respondent_verified: boolean | null;
+  is_smoker: boolean | null;
+  current_smoke_brand: string | null;
+  ba_intercepted: boolean | null;
+  previous_brand_used: string | null;
+  ba_told_about_brand: boolean | null;
+  pack_sale_done: boolean | null;
+  remarks: string | null;
+};
+
+type Filters = {
+  dateFrom: string;
+  dateTo: string;
+  baCodes: string[];
+  callStatus: string;
+  finalStatus: string;
+};
+
+function getTodayString() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = `${now.getMonth() + 1}`.padStart(2, "0");
+  const day = `${now.getDate()}`.padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+const initialFilters: Filters = {
+  dateFrom: getTodayString(),
+  dateTo: getTodayString(),
+  baCodes: [],
+  callStatus: "",
+  finalStatus: "",
+};
+
+export default function CSRContactsPage() {
+  const [contacts, setContacts] = useState<ContactRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [filters, setFilters] = useState<Filters>(initialFilters);
+  const [selectedContact, setSelectedContact] = useState<ContactRow | null>(null);
+
+  const [currentUserId, setCurrentUserId] = useState<string>("");
+  const [allBaOptions, setAllBaOptions] = useState<string[]>([]);
+  const [retryKey, setRetryKey] = useState(0);
+
+  const canEdit = true;
+
+  const loadAllBACodes = useCallback(async () => {
+    try {
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) return;
+
+      const { data, error } = await supabase
+        .from("contacts_master")
+        .select("ba_code")
+        .eq("assigned_to", user.id)
+        .not("ba_code", "is", null)
+        .limit(5000);
+
+      if (error) throw error;
+
+      const options = Array.from(
+        new Set((data ?? []).map((item) => item.ba_code?.trim()).filter(Boolean))
+      ).sort() as string[];
+
+      setAllBaOptions(options);
+    } catch (err) {
+      console.error("Failed to load CSR contact BA options:", err);
+      setAllBaOptions([]);
+    }
+  }, []);
+
+  const loadContacts = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError("");
+
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) throw new Error("User session not found. Please login again.");
+
+      setCurrentUserId(user.id);
+
+      let baseQuery = supabase
+        .from("contacts_master")
+        .select("id, assigned_to, record_date, ba_code")
+        .eq("assigned_to", user.id);
+
+      if (filters.dateFrom) {
+        baseQuery = baseQuery.gte("record_date", filters.dateFrom);
+      }
+
+      if (filters.dateTo) {
+        baseQuery = baseQuery.lte("record_date", filters.dateTo);
+      }
+
+      if (filters.baCodes.length > 0) {
+        baseQuery = baseQuery.in("ba_code", filters.baCodes);
+      }
+
+      const baseResult = await Promise.race([
+        baseQuery,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Contacts request timed out")), 15000)
+        ),
+      ]);
+
+      if (baseResult.error) throw baseResult.error;
+
+      const assignedMasterRows =
+        (baseResult.data as {
+          id: number;
+          assigned_to: string | null;
+          record_date: string | null;
+          ba_code: string | null;
+        }[]) ?? [];
+
+      if (assignedMasterRows.length === 0) {
+        setContacts([]);
+        return;
+      }
+
+      const assignedIds = assignedMasterRows.map((item) => item.id);
+      const masterMap = new Map<
+        number,
+        {
+          assigned_to: string | null;
+          record_date: string | null;
+          ba_code: string | null;
+        }
+      >();
+
+      assignedMasterRows.forEach((item) => {
+        masterMap.set(item.id, {
+          assigned_to: item.assigned_to,
+          record_date: item.record_date,
+          ba_code: item.ba_code,
+        });
+      });
+
+      let viewQuery = supabase
+        .from("contacts_with_latest_call_status")
+        .select(`
+          id,
+          customer_name,
+          contact_number,
+          ba_code,
+          record_date,
+          latest_call_status,
+          latest_verification_status,
+          latest_dialing_result,
+          latest_respondent_verified,
+          latest_is_smoker,
+          latest_current_smoke_brand,
+          latest_ba_intercepted,
+          latest_previous_brand_used,
+          latest_ba_told_about_brand,
+          latest_pack_sale_done,
+          latest_remarks,
+          latest_call_at,
+          latest_called_by
+        `)
+        .in("id", assignedIds)
+        .order("id", { ascending: false })
+        .limit(1000);
+
+      if (filters.callStatus) {
+        viewQuery = viewQuery.eq("latest_call_status", filters.callStatus);
+      }
+
+      const viewResult = await Promise.race([
+        viewQuery,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Contacts request timed out")), 15000)
+        ),
+      ]);
+
+      if (viewResult.error) throw viewResult.error;
+
+      let mergedContacts: ContactRow[] = (
+        (viewResult.data ?? []) as Omit<ContactRow, "call_attempts">[]
+      ).map((item) => ({
+        ...item,
+        assigned_to: masterMap.get(item.id)?.assigned_to ?? null,
+        ba_code: item.ba_code ?? masterMap.get(item.id)?.ba_code ?? null,
+        record_date:
+          normalizeDate(item.record_date) ||
+          normalizeDate(masterMap.get(item.id)?.record_date) ||
+          null,
+        call_attempts: 0,
+      }));
+
+      if (filters.finalStatus) {
+        mergedContacts = mergedContacts.filter((contact) => {
+          const finalStatus = normalizeFinalStatus(
+            contact.latest_verification_status
+          );
+          return finalStatus === filters.finalStatus;
+        });
+      }
+
+      const attemptsResult = await supabase
+        .from("contact_call_logs")
+        .select("contact_id")
+        .in("contact_id", assignedIds);
+
+      if (attemptsResult.error) throw attemptsResult.error;
+
+      const attemptsMap = new Map<number, number>();
+      (attemptsResult.data ?? []).forEach((item) => {
+        const current = attemptsMap.get(item.contact_id) ?? 0;
+        attemptsMap.set(item.contact_id, current + 1);
+      });
+
+      mergedContacts = mergedContacts.map((item) => ({
+        ...item,
+        call_attempts: attemptsMap.get(item.id) ?? 0,
+      }));
+
+      setContacts(mergedContacts);
+    } catch (err: any) {
+      console.error("CSR loadContacts error:", err);
+      setError(err?.message || "Failed to load contacts");
+      setContacts([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [filters]);
+
+  useEffect(() => {
+    void loadAllBACodes();
+  }, [loadAllBACodes]);
+
+  useEffect(() => {
+    void loadContacts();
+  }, [loadContacts, retryKey]);
+
+  async function handleSaveCallLog(payload: SavePayload) {
+    try {
+      setError("");
+
+      const {
+        data: { user },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError) throw userError;
+      if (!user) throw new Error("User session not found. Please login again.");
+
+      const { data: contactCheck, error: contactCheckError } = await supabase
+        .from("contacts_master")
+        .select("id, assigned_to")
+        .eq("id", payload.contact_id)
+        .single();
+
+      if (contactCheckError) throw contactCheckError;
+
+      if (!contactCheck || contactCheck.assigned_to !== user.id) {
+        throw new Error("Unauthorized: You can only update your assigned contacts");
+      }
+
+      const insertResult = await Promise.race([
+        supabase.from("contact_call_logs").insert({
+          contact_id: payload.contact_id,
+          call_status: payload.call_status,
+          verification_status: payload.verification_status,
+          dialing_result: payload.dialing_result,
+          respondent_verified: payload.respondent_verified,
+          is_smoker: payload.is_smoker,
+          current_smoke_brand: payload.current_smoke_brand,
+          ba_intercepted: payload.ba_intercepted,
+          previous_brand_used: payload.previous_brand_used,
+          ba_told_about_brand: payload.ba_told_about_brand,
+          pack_sale_done: payload.pack_sale_done,
+          remarks: payload.remarks,
+          created_by: user.id,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Save request timed out")), 15000)
+        ),
+      ]);
+
+      if (insertResult.error) throw insertResult.error;
+
+      setSelectedContact(null);
+      await loadContacts();
+    } catch (err: any) {
+      console.error("CSR handleSaveCallLog error:", err);
+      setError(err?.message || "Failed to save call log");
+      throw err;
+    }
+  }
+
+  function handleOpenModal(contact: ContactRow) {
+    if (!canEdit) return;
+
+    if (contact.assigned_to && currentUserId && contact.assigned_to !== currentUserId) {
+      setError("You can only update your assigned contacts");
+      return;
+    }
+
+    if (contact.call_attempts >= 1) {
+      const confirmed = window.confirm(
+        `This contact already has ${contact.call_attempts} call attempt${
+          contact.call_attempts > 1 ? "s" : ""
+        }. Do you want to add another update?`
+      );
+
+      if (!confirmed) return;
+    }
+
+    setSelectedContact(contact);
+  }
+
+  function handleCloseModal() {
+    setSelectedContact(null);
+  }
+
+  function resetFilters() {
+    setFilters({
+      ...initialFilters,
+      dateFrom: getTodayString(),
+      dateTo: getTodayString(),
+    });
+  }
+
+  return (
+    <div className="space-y-5 pt-2">
+      <section className="rounded-2xl border bg-white p-4 shadow-sm">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-6">
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-gray-600">
+              Date From
+            </label>
+            <div className="relative">
+              <CalendarDays className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <input
+                type="date"
+                value={filters.dateFrom}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, dateFrom: e.target.value }))
+                }
+                className="w-full rounded-xl border py-2 pl-9 pr-3 text-sm outline-none transition focus:border-gray-400"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-gray-600">
+              Date To
+            </label>
+            <div className="relative">
+              <CalendarDays className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+              <input
+                type="date"
+                value={filters.dateTo}
+                onChange={(e) =>
+                  setFilters((prev) => ({ ...prev, dateTo: e.target.value }))
+                }
+                className="w-full rounded-xl border py-2 pl-9 pr-3 text-sm outline-none transition focus:border-gray-400"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-gray-600">
+              BA Code
+            </label>
+            <MultiSelectBA
+              options={allBaOptions}
+              selected={filters.baCodes}
+              onChange={(next) =>
+                setFilters((prev) => ({ ...prev, baCodes: next }))
+              }
+            />
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-gray-600">
+              Call Status
+            </label>
+            <select
+              value={filters.callStatus}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, callStatus: e.target.value }))
+              }
+              className="h-[44px] w-full rounded-xl border px-3 text-sm outline-none transition focus:border-gray-400"
+            >
+              <option value="">All</option>
+              <option value="Called">Called</option>
+              <option value="Not Called">Not Called</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-gray-600">
+              Final Status
+            </label>
+            <select
+              value={filters.finalStatus}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, finalStatus: e.target.value }))
+              }
+              className="h-[44px] w-full rounded-xl border px-3 text-sm outline-none transition focus:border-gray-400"
+            >
+              <option value="">All</option>
+              <option value="Verified">Verified</option>
+              <option value="Not Verified">Not Verified</option>
+              <option value="Pending">Pending</option>
+            </select>
+          </div>
+
+          <div className="flex items-end gap-3">
+            <button
+              type="button"
+              onClick={() => setRetryKey((prev) => prev + 1)}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-black px-4 py-2 text-sm font-medium text-white transition hover:opacity-90"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Refresh
+            </button>
+
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="w-full rounded-xl border px-4 py-2 text-sm font-medium text-gray-700 transition hover:bg-gray-50"
+            >
+              Reset Filters
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div className="text-sm text-gray-600">
+        Showing <span className="font-semibold">{contacts.length}</span> contacts
+      </div>
+
+      {error ? (
+        <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-600">
+          {error}
+        </div>
+      ) : null}
+
+      {loading ? (
+        <div className="rounded-2xl border bg-white p-6 text-sm text-gray-500">
+          Loading contacts...
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-2xl border bg-white shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="min-w-full border-collapse text-sm">
+              <thead className="bg-gray-50">
+                <tr>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Date</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">BA Code</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Customer</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Contact</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Call Status</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Final Status</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Call Attempts</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Action</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {contacts.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-gray-500">
+                      No contacts found
+                    </td>
+                  </tr>
+                ) : (
+                  contacts.map((contact) => {
+                    const finalStatus = normalizeFinalStatus(
+                      contact.latest_verification_status
+                    );
+                    const hasCallUpdate = !!contact.latest_call_status;
+
+                    return (
+                      <tr key={contact.id} className="hover:bg-gray-50">
+                        <td className="border-b px-4 py-3">
+                          {formatDate(contact.record_date)}
+                        </td>
+
+                        <td className="border-b px-4 py-3 font-medium">
+                          {contact.ba_code || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {contact.customer_name || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {contact.contact_number || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenModal(contact)}
+                            className={`rounded-full px-3 py-1 text-xs font-medium text-white ${
+                              hasCallUpdate
+                                ? "bg-green-600 hover:bg-green-700"
+                                : "bg-gray-400 hover:bg-gray-500"
+                            }`}
+                          >
+                            {contact.latest_call_status || "Not Updated"}
+                          </button>
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <span
+                            className={`inline-flex rounded-full px-3 py-1 text-xs font-medium text-white ${
+                              finalStatus === "Verified"
+                                ? "bg-green-600"
+                                : finalStatus === "Not Verified"
+                                ? "bg-red-600"
+                                : "bg-gray-400"
+                            }`}
+                          >
+                            {finalStatus}
+                          </span>
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <span className="inline-flex min-w-[32px] items-center justify-center rounded-full bg-gray-100 px-2 py-1 text-xs font-medium text-gray-700">
+                            {contact.call_attempts}
+                          </span>
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <button
+                            type="button"
+                            onClick={() => handleOpenModal(contact)}
+                            className="rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-gray-50"
+                          >
+                            Update
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <CallLogModal
+        open={!!selectedContact}
+        onClose={handleCloseModal}
+        contact={selectedContact}
+        onSave={handleSaveCallLog}
+      />
+    </div>
+  );
+}
+
+type MultiSelectBAProps = {
+  options: string[];
+  selected: string[];
+  onChange: (value: string[]) => void;
+};
+
+function MultiSelectBA({ options, selected, onChange }: MultiSelectBAProps) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    function handleClickOutside(event: MouseEvent) {
+      if (!wrapperRef.current) return;
+      if (!wrapperRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    }
+
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const filteredOptions = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return options;
+    return options.filter((option) => option.toLowerCase().includes(query));
+  }, [options, search]);
+
+  const allSelected = options.length > 0 && selected.length === options.length;
+
+  const buttonLabel = useMemo(() => {
+    if (selected.length === 0) return "All BAs";
+    if (allSelected) return "All BAs selected";
+    if (selected.length === 1) return selected[0];
+    return `${selected.length} BA Codes selected`;
+  }, [selected, allSelected]);
+
+  function toggleOption(option: string) {
+    if (selected.includes(option)) {
+      onChange(selected.filter((item) => item !== option));
+    } else {
+      onChange([...selected, option]);
+    }
+  }
+
+  function toggleAll() {
+    if (allSelected) {
+      onChange([]);
+    } else {
+      onChange(options);
+    }
+  }
+
+  function clearOne(option: string) {
+    onChange(selected.filter((item) => item !== option));
+  }
+
+  return (
+    <div className="relative" ref={wrapperRef}>
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex h-[44px] w-full items-center justify-between rounded-xl border px-3 text-left text-sm"
+      >
+        <span className="truncate text-gray-700">{buttonLabel}</span>
+        <div className="ml-3 flex items-center gap-2">
+          {selected.length > 0 ? (
+            <span className="text-xs text-gray-500">{selected.length}</span>
+          ) : null}
+          <ChevronDown className="h-4 w-4 text-gray-500" />
+        </div>
+      </button>
+
+      {open ? (
+        <div className="absolute z-20 mt-2 w-full rounded-xl border bg-white p-2 shadow-lg">
+          <div className="relative mb-2">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search BA code..."
+              className="w-full rounded-lg border py-2 pl-9 pr-3 text-sm outline-none"
+            />
+          </div>
+
+          <label className="mb-2 flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium hover:bg-gray-50">
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={toggleAll}
+              className="h-4 w-4 rounded border-gray-300"
+            />
+            <span>Select All BAs</span>
+          </label>
+
+          {selected.length > 0 ? (
+            <div className="mb-2 max-h-20 overflow-y-auto rounded-lg border bg-gray-50 p-2">
+              <div className="flex flex-wrap gap-2">
+                {selected.map((item) => (
+                  <span
+                    key={item}
+                    className="inline-flex items-center gap-1 rounded-full bg-white px-2 py-1 text-xs text-gray-700"
+                  >
+                    {item}
+                    <button
+                      type="button"
+                      onClick={() => clearOne(item)}
+                      className="text-gray-500 hover:text-gray-700"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="max-h-56 overflow-y-auto">
+            {filteredOptions.length === 0 ? (
+              <div className="px-3 py-2 text-sm text-gray-500">
+                No BA code found
+              </div>
+            ) : (
+              filteredOptions.map((option) => {
+                const checked = selected.includes(option);
+
+                return (
+                  <label
+                    key={option}
+                    className="flex cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-sm hover:bg-gray-50"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleOption(option)}
+                      className="h-4 w-4 rounded border-gray-300"
+                    />
+                    <span>{option}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function normalizeDate(value?: string | null) {
+  if (!value) return "";
+  return value.slice(0, 10);
+}
+
+function formatDate(value?: string | null) {
+  if (!value) return "-";
+  const onlyDate = value.slice(0, 10);
+  const date = new Date(onlyDate);
+  if (Number.isNaN(date.getTime())) return onlyDate;
+  return date.toLocaleDateString();
+}
+
+function normalizeFinalStatus(value?: string | null) {
+  if (!value) return "Pending";
+
+  const normalized = value.trim().toLowerCase();
+
+  if (normalized === "verified") return "Verified";
+  if (normalized === "not verified") return "Not Verified";
+
+  return value;
+}

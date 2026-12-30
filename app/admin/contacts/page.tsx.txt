@@ -1,0 +1,619 @@
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { supabase } from "@/lib/supabase/client";
+import CallLogModal from "@/components/CallLogModal";
+
+type UserRole = "admin" | "csr" | "viewer";
+
+type ContactRow = {
+  id: number;
+  customer_name: string | null;
+  contact_number: string | null;
+  ba_code: string | null;
+  record_date: string | null;
+
+  assigned_to: string | null;
+  assigned_to_code: string | null;
+
+  latest_call_status: "Called" | "Not Called" | null;
+  latest_verification_status: "Verified" | "Not Verified" | null;
+  latest_dialing_result: string | null;
+  latest_respondent_verified: boolean | null;
+  latest_is_smoker: boolean | null;
+  latest_current_smoke_brand: string | null;
+  latest_ba_intercepted: boolean | null;
+  latest_previous_brand_used: string | null;
+  latest_ba_told_about_brand: boolean | null;
+  latest_pack_sale_done: boolean | null;
+  latest_remarks: string | null;
+  latest_call_at: string | null;
+  latest_called_by: string | null;
+
+  call_attempts: number;
+};
+
+type SavePayload = {
+  contact_id: number;
+  call_status: "Called" | "Not Called";
+  verification_status: "Verified" | "Not Verified" | null;
+  dialing_result: string | null;
+  respondent_verified: boolean | null;
+  is_smoker: boolean | null;
+  current_smoke_brand: string | null;
+  ba_intercepted: boolean | null;
+  previous_brand_used: string | null;
+  ba_told_about_brand: boolean | null;
+  pack_sale_done: boolean | null;
+  remarks: string | null;
+};
+
+type Filters = {
+  date: string;
+  baCode: string;
+  assignedTo: string;
+  callStatus: string;
+  finalStatus: string;
+};
+
+const initialFilters: Filters = {
+  date: "",
+  baCode: "",
+  assignedTo: "",
+  callStatus: "",
+  finalStatus: "",
+};
+
+export default function ContactsPage() {
+  const [contacts, setContacts] = useState<ContactRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [filters, setFilters] = useState<Filters>(initialFilters);
+  const [selectedContact, setSelectedContact] = useState<ContactRow | null>(null);
+
+  const [userRole, setUserRole] = useState<UserRole>("admin");
+  const canEdit = userRole === "admin" || userRole === "csr";
+
+  useEffect(() => {
+    void loadUserRole();
+    void loadContacts();
+  }, []);
+
+  async function loadUserRole() {
+    setUserRole("admin");
+  }
+
+  async function loadContacts() {
+    try {
+      setLoading(true);
+      setError("");
+
+      const viewResult = await Promise.race([
+        supabase
+          .from("contacts_with_latest_call_status")
+          .select(
+            `
+              id,
+              customer_name,
+              contact_number,
+              ba_code,
+              record_date,
+              latest_call_status,
+              latest_verification_status,
+              latest_dialing_result,
+              latest_respondent_verified,
+              latest_is_smoker,
+              latest_current_smoke_brand,
+              latest_ba_intercepted,
+              latest_previous_brand_used,
+              latest_ba_told_about_brand,
+              latest_pack_sale_done,
+              latest_remarks,
+              latest_call_at,
+              latest_called_by
+            `
+          )
+          .order("id", { ascending: false })
+          .limit(1000),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Contacts request timed out")), 15000)
+        ),
+      ]);
+
+      if (viewResult.error) {
+        throw viewResult.error;
+      }
+
+      let mergedContacts: ContactRow[] = (
+        (viewResult.data ?? []) as Omit<
+          ContactRow,
+          "call_attempts" | "assigned_to" | "assigned_to_code"
+        >[]
+      ).map((item) => ({
+        ...item,
+        assigned_to: null,
+        assigned_to_code: null,
+        record_date: normalizeDate(item.record_date) || null,
+        call_attempts: 0,
+      }));
+
+      const contactIds = mergedContacts.map((item) => item.id);
+
+      if (contactIds.length > 0) {
+        const attemptsResult = await supabase
+          .from("contact_call_logs")
+          .select("contact_id")
+          .in("contact_id", contactIds);
+
+        if (attemptsResult.error) {
+          throw attemptsResult.error;
+        }
+
+        const attemptsMap = new Map<number, number>();
+        (attemptsResult.data ?? []).forEach((item) => {
+          const current = attemptsMap.get(item.contact_id) ?? 0;
+          attemptsMap.set(item.contact_id, current + 1);
+        });
+
+        mergedContacts = mergedContacts.map((item) => ({
+          ...item,
+          call_attempts: attemptsMap.get(item.id) ?? 0,
+        }));
+
+        const assignmentResult = await supabase
+          .from("contacts_master")
+          .select("id, assigned_to")
+          .in("id", contactIds);
+
+        if (assignmentResult.error) {
+          throw assignmentResult.error;
+        }
+
+        const assignedToMap = new Map<number, string | null>();
+        const assignedUserIds = new Set<string>();
+
+        (assignmentResult.data ?? []).forEach((item) => {
+          assignedToMap.set(item.id, item.assigned_to ?? null);
+          if (item.assigned_to) {
+            assignedUserIds.add(item.assigned_to);
+          }
+        });
+
+        const assignedIdsArray = Array.from(assignedUserIds);
+        let csrCodeMap = new Map<string, string | null>();
+
+        if (assignedIdsArray.length > 0) {
+          const profilesResult = await supabase
+  .from("profiles")
+  .select("id, full_name, email")
+  .in("id", assignedIdsArray);
+
+if (profilesResult.error) {
+  throw profilesResult.error;
+}
+
+csrCodeMap = new Map(
+  (profilesResult.data ?? []).map((item) => [
+    item.id,
+    item.full_name || item.email || null,
+  ])
+);
+        }
+
+        mergedContacts = mergedContacts.map((item) => {
+          const assignedTo = assignedToMap.get(item.id) ?? null;
+
+          return {
+            ...item,
+            assigned_to: assignedTo,
+            assigned_to_code: assignedTo ? csrCodeMap.get(assignedTo) ?? null : null,
+          };
+        });
+      }
+
+      const missingDateIds = mergedContacts
+        .filter((item) => !item.record_date)
+        .map((item) => item.id);
+
+      if (missingDateIds.length > 0) {
+        const masterResult = await supabase
+          .from("contacts_master")
+          .select("id, record_date")
+          .in("id", missingDateIds);
+
+        if (masterResult.error) {
+          throw masterResult.error;
+        }
+
+        const recordDateMap = new Map<number, string | null>();
+        (masterResult.data ?? []).forEach((item) => {
+          recordDateMap.set(item.id, normalizeDate(item.record_date) || null);
+        });
+
+        mergedContacts = mergedContacts.map((item) => ({
+          ...item,
+          record_date: item.record_date ?? recordDateMap.get(item.id) ?? null,
+        }));
+      }
+
+      setContacts(mergedContacts);
+    } catch (err: any) {
+      console.error("loadContacts error:", err);
+      setError(err?.message || "Failed to load contacts");
+      setContacts([]);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleSaveCallLog(payload: SavePayload) {
+    try {
+      setError("");
+
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+
+      const insertResult = await Promise.race([
+        supabase.from("contact_call_logs").insert({
+          contact_id: payload.contact_id,
+          call_status: payload.call_status,
+          verification_status: payload.verification_status,
+          dialing_result: payload.dialing_result,
+          respondent_verified: payload.respondent_verified,
+          is_smoker: payload.is_smoker,
+          current_smoke_brand: payload.current_smoke_brand,
+          ba_intercepted: payload.ba_intercepted,
+          previous_brand_used: payload.previous_brand_used,
+          ba_told_about_brand: payload.ba_told_about_brand,
+          pack_sale_done: payload.pack_sale_done,
+          remarks: payload.remarks,
+          created_by: user?.id ?? null,
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Save request timed out")), 15000)
+        ),
+      ]);
+
+      if (insertResult.error) {
+        throw insertResult.error;
+      }
+
+      setSelectedContact(null);
+      await loadContacts();
+    } catch (err: any) {
+      console.error("handleSaveCallLog error:", err);
+      setError(err?.message || "Failed to save call log");
+      throw err;
+    }
+  }
+
+  const baCodeOptions = useMemo(() => {
+    return Array.from(
+      new Set(contacts.map((item) => item.ba_code?.trim()).filter(Boolean))
+    ).sort() as string[];
+  }, [contacts]);
+
+  const filteredContacts = useMemo(() => {
+    return contacts.filter((contact) => {
+      const matchesDate =
+        !filters.date ||
+        normalizeDate(contact.record_date) === normalizeDate(filters.date);
+
+      const matchesBaCode =
+        !filters.baCode ||
+        (contact.ba_code || "")
+          .toLowerCase()
+          .includes(filters.baCode.toLowerCase());
+
+      const matchesCallStatus =
+        !filters.callStatus || contact.latest_call_status === filters.callStatus;
+
+      const finalStatus = normalizeFinalStatus(contact.latest_verification_status);
+
+      const matchesFinalStatus =
+        !filters.finalStatus || finalStatus === filters.finalStatus;
+
+      return (
+        matchesDate &&
+        matchesBaCode &&
+        matchesCallStatus &&
+        matchesFinalStatus
+      );
+    });
+  }, [contacts, filters]);
+
+  function handleOpenModal(contact: ContactRow) {
+    if (!canEdit) return;
+
+    if (contact.call_attempts >= 1) {
+      const confirmed = window.confirm(
+        `This contact already has ${contact.call_attempts} call attempt${
+          contact.call_attempts > 1 ? "s" : ""
+        }. Do you want to add another update?`
+      );
+
+      if (!confirmed) return;
+    }
+
+    setSelectedContact(contact);
+  }
+
+  function handleCloseModal() {
+    setSelectedContact(null);
+  }
+
+  function resetFilters() {
+    setFilters(initialFilters);
+  }
+
+  return (
+    <div className="p-6">
+      <div className="mb-6 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+        <div>
+          <h1 className="text-2xl font-semibold">Contacts</h1>
+          <p className="text-sm text-gray-500">
+            Filter by Date, BA Code, Call Status and Final Status
+          </p>
+        </div>
+
+        <div className="text-sm text-gray-600">
+          Role: <span className="font-semibold uppercase">{userRole}</span>
+        </div>
+      </div>
+
+      <div className="mb-6 rounded-lg border bg-white p-4 shadow-sm">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-5">
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700">
+              Date
+            </label>
+            <input
+              type="date"
+              value={filters.date}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, date: e.target.value }))
+              }
+              className="w-full rounded-md border px-3 py-2 text-sm"
+            />
+          </div>
+
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700">
+              BA Code
+            </label>
+            <input
+              list="ba-code-list"
+              value={filters.baCode}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, baCode: e.target.value }))
+              }
+              placeholder="Enter BA code"
+              className="w-full rounded-md border px-3 py-2 text-sm"
+            />
+            <datalist id="ba-code-list">
+              {baCodeOptions.map((code) => (
+                <option key={code} value={code} />
+              ))}
+            </datalist>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700">
+              Call Status
+            </label>
+            <select
+              value={filters.callStatus}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, callStatus: e.target.value }))
+              }
+              className="w-full rounded-md border px-3 py-2 text-sm"
+            >
+              <option value="">All</option>
+              <option value="Called">Called</option>
+              <option value="Not Called">Not Called</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-sm font-medium text-gray-700">
+              Final Status
+            </label>
+            <select
+              value={filters.finalStatus}
+              onChange={(e) =>
+                setFilters((prev) => ({ ...prev, finalStatus: e.target.value }))
+              }
+              className="w-full rounded-md border px-3 py-2 text-sm"
+            >
+              <option value="">All</option>
+              <option value="Verified">Verified</option>
+              <option value="Not Verified">Not Verified</option>
+              <option value="Pending">Pending</option>
+            </select>
+          </div>
+
+          <div className="flex items-end">
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="w-full rounded-md border px-4 py-2 text-sm font-medium hover:bg-gray-50"
+            >
+              Reset Filters
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="mb-4 text-sm text-gray-600">
+        Showing <span className="font-semibold">{filteredContacts.length}</span> of{" "}
+        <span className="font-semibold">{contacts.length}</span> contacts
+      </div>
+
+      {error ? (
+        <div className="mb-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          {error}
+        </div>
+      ) : null}
+
+      {loading ? (
+        <div className="rounded-lg border bg-white p-6 text-sm text-gray-500">
+          Loading contacts...
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-lg border bg-white shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="min-w-full border-collapse text-sm">
+              <thead className="bg-gray-50">
+                <tr>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Date</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">BA Code</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Customer</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Contact</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Assigned To</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Call Status</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Final Status</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Call Attempts</th>
+                  <th className="border-b px-4 py-3 text-left font-semibold">Action</th>
+                </tr>
+              </thead>
+
+              <tbody>
+                {filteredContacts.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-gray-500">
+                      No contacts found
+                    </td>
+                  </tr>
+                ) : (
+                  filteredContacts.map((contact) => {
+                    const finalStatus = normalizeFinalStatus(
+                      contact.latest_verification_status
+                    );
+                    const hasCallUpdate = !!contact.latest_call_status;
+
+                    return (
+                      <tr key={contact.id} className="hover:bg-gray-50">
+                        <td className="border-b px-4 py-3">
+                          {formatDate(contact.record_date)}
+                        </td>
+
+                        <td className="border-b px-4 py-3 font-medium">
+                          {contact.ba_code || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {contact.customer_name || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {contact.contact_number || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {contact.assigned_to_code || "-"}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {canEdit ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenModal(contact)}
+                              className={`rounded-full px-3 py-1 text-xs font-medium text-white ${
+                                hasCallUpdate
+                                  ? "bg-green-600 hover:bg-green-700"
+                                  : "bg-gray-400 hover:bg-gray-500"
+                              }`}
+                            >
+                              {contact.latest_call_status || "Not Updated"}
+                            </button>
+                          ) : (
+                            <span
+                              className={`inline-flex rounded-full px-3 py-1 text-xs font-medium text-white ${
+                                hasCallUpdate ? "bg-green-600" : "bg-gray-400"
+                              }`}
+                            >
+                              {contact.latest_call_status || "Not Updated"}
+                            </span>
+                          )}
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <span
+                            className={`inline-flex rounded-full px-3 py-1 text-xs font-medium text-white ${
+                              finalStatus === "Verified"
+                                ? "bg-green-600"
+                                : finalStatus === "Not Verified"
+                                ? "bg-red-600"
+                                : "bg-gray-400"
+                            }`}
+                          >
+                            {finalStatus}
+                          </span>
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          <span className="inline-flex min-w-[32px] items-center justify-center rounded-full bg-gray-100 px-2 py-1 text-xs font-medium text-gray-700">
+                            {contact.call_attempts}
+                          </span>
+                        </td>
+
+                        <td className="border-b px-4 py-3">
+                          {canEdit ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenModal(contact)}
+                              className="rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-gray-50"
+                            >
+                              Update
+                            </button>
+                          ) : (
+                            <span className="text-xs text-gray-400">View Only</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <CallLogModal
+        open={!!selectedContact}
+        onClose={handleCloseModal}
+        contact={selectedContact}
+        onSave={handleSaveCallLog}
+      />
+    </div>
+  );
+}
+
+function normalizeDate(value?: string | null) {
+  if (!value) return "";
+  return value.slice(0, 10);
+}
+
+function formatDate(value?: string | null) {
+  if (!value) return "-";
+
+  const onlyDate = value.slice(0, 10);
+  const date = new Date(onlyDate);
+
+  if (Number.isNaN(date.getTime())) return onlyDate;
+
+  return date.toLocaleDateString();
+}
+
+function normalizeFinalStatus(value?: string | null) {
+  if (!value) return "Pending";
+
+  const normalized = value.trim().toLowerCase();
+
+  if (normalized === "verified") return "Verified";
+  if (normalized === "not verified") return "Not Verified";
+
+  return value;
+}

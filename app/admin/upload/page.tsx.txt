@@ -1,0 +1,282 @@
+"use client";
+
+import { useState } from "react";
+import * as XLSX from "xlsx";
+import { supabase } from "@/lib/supabase/client";
+
+type UploadState =
+  | "idle"
+  | "parsing"
+  | "uploading"
+  | "processing"
+  | "success"
+  | "error";
+
+type ProcessBatchResult = {
+  total_rows?: number;
+  added_count?: number;
+  duplicate_count?: number;
+};
+
+const CHUNK_SIZE = 500;
+
+export default function AdminUploadPage() {
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [uploadState, setUploadState] = useState<UploadState>("idle");
+  const [statusText, setStatusText] = useState("Waiting for file...");
+  const [progress, setProgress] = useState(0);
+  const [resultText, setResultText] = useState("");
+
+  const isBusy =
+    uploadState === "parsing" ||
+    uploadState === "uploading" ||
+    uploadState === "processing";
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] ?? null;
+    setSelectedFile(file);
+    setUploadState("idle");
+    setProgress(0);
+    setResultText("");
+    setStatusText(file ? `Selected file: ${file.name}` : "Waiting for file...");
+  };
+
+  const parseExcelFile = async (file: File): Promise<Record<string, any>[]> => {
+    const buffer = await file.arrayBuffer();
+    const workbook = XLSX.read(buffer, { type: "array" });
+    const firstSheetName = workbook.SheetNames[0];
+    const worksheet = workbook.Sheets[firstSheetName];
+
+    return XLSX.utils.sheet_to_json<Record<string, any>>(worksheet, {
+      defval: "",
+      raw: false,
+    });
+  };
+
+  const chunkArray = <T,>(array: T[], size: number): T[][] => {
+    const chunks: T[][] = [];
+    for (let i = 0; i < array.length; i += size) {
+      chunks.push(array.slice(i, i + size));
+    }
+    return chunks;
+  };
+
+  const normalizeValue = (value: any) => {
+    if (value === undefined || value === null) return null;
+    const str = String(value).trim();
+    return str === "" ? null : str;
+  };
+
+  const getValue = (row: Record<string, any>, keys: string[]) => {
+    for (const key of keys) {
+      if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== "") {
+        return normalizeValue(row[key]);
+      }
+    }
+    return null;
+  };
+
+  const handleUpload = async () => {
+    if (!selectedFile) {
+      setStatusText("Please choose a file first.");
+      return;
+    }
+
+    try {
+      setUploadState("parsing");
+      setProgress(5);
+      setResultText("");
+      setStatusText("Reading Excel file...");
+
+      const rawRows = await parseExcelFile(selectedFile);
+
+      if (!rawRows.length) {
+        setUploadState("error");
+        setProgress(0);
+        setStatusText("No rows found in the Excel file.");
+        return;
+      }
+
+      const batchId = crypto.randomUUID();
+
+      const formattedRows = rawRows.map((row) => ({
+        batch_id: batchId,
+	file_name: selectedFile.name,
+        record_date: getValue(row, [
+ 	 "record_date",
+  	"Record Date",
+  	"RecordDate",
+  	"date",
+  	"Date",
+  	"DATE",]),
+        ba_code: getValue(row, ["ba_code", "BA Code", "BA_CODE", "ba"]),
+        contact_number: getValue(row, [
+          "contact_number",
+          "Contact Number",
+          "ContactNumber",
+          "phone",
+          "Phone",
+        ]),
+        customer_name: getValue(row, [
+          "customer_name",
+          "Customer Name",
+          "CustomerName",
+          "contact_name",
+          "Contact Name",
+          "name",
+          "Name",
+        ]),
+        current_brand: getValue(row, [
+          "current_brand",
+          "Current Brand",
+          "CurrentBrand",
+          "brand",
+          "Brand",
+        ]),
+      }));
+
+      const validRows = formattedRows.filter(
+        (row) => row.contact_number || row.customer_name || row.ba_code || row.record_date
+      );
+
+      if (!validRows.length) {
+        setUploadState("error");
+        setProgress(0);
+        setStatusText("No valid rows found after parsing.");
+        return;
+      }
+
+      const chunks = chunkArray(validRows, CHUNK_SIZE);
+
+      setUploadState("uploading");
+      setProgress(10);
+      setStatusText(
+        `Uploading ${validRows.length} rows in ${chunks.length} chunks...`
+      );
+
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+
+        const { error } = await supabase
+          .from("contacts_import_staging")
+          .insert(chunk);
+
+        if (error) {
+          throw new Error(`Chunk ${i + 1} failed: ${error.message}`);
+        }
+
+        const uploadProgress = 10 + Math.round(((i + 1) / chunks.length) * 70);
+        setProgress(uploadProgress);
+        setStatusText(`Uploading chunk ${i + 1} of ${chunks.length}...`);
+      }
+
+      setUploadState("processing");
+      setProgress(85);
+      setStatusText("Processing uploaded rows and checking duplicates...");
+
+      const { data, error } = await supabase.rpc("process_contacts_batch", {
+        p_batch_id: batchId,
+      });
+
+      if (error) {
+        throw new Error(`Processing failed: ${error.message}`);
+      }
+
+      const result: ProcessBatchResult = Array.isArray(data) ? data[0] ?? {} : data ?? {};
+
+      setUploadState("success");
+      setProgress(100);
+      setStatusText("Upload completed successfully.");
+      setResultText(
+        `Total rows: ${result.total_rows ?? validRows.length}, Added: ${
+          result.added_count ?? 0
+        }, Duplicates skipped: ${result.duplicate_count ?? 0}`
+      );
+    } catch (error: any) {
+      setUploadState("error");
+      setProgress(0);
+      setStatusText(error?.message || "Upload failed.");
+    }
+  };
+
+  const progressBarClass =
+    uploadState === "error"
+      ? "bg-red-500"
+      : uploadState === "success"
+      ? "bg-green-600"
+      : "bg-blue-600";
+
+  const statusBadgeClass =
+    uploadState === "error"
+      ? "bg-red-100 text-red-700 border-red-200"
+      : uploadState === "success"
+      ? "bg-green-100 text-green-700 border-green-200"
+      : uploadState === "processing"
+      ? "bg-yellow-100 text-yellow-700 border-yellow-200"
+      : uploadState === "uploading" || uploadState === "parsing"
+      ? "bg-blue-100 text-blue-700 border-blue-200"
+      : "bg-gray-100 text-gray-700 border-gray-200";
+
+  return (
+    <div className="min-h-screen bg-gray-100 px-6 py-10">
+      <div className="mx-auto max-w-5xl rounded-2xl border bg-white p-8 shadow-sm">
+        <h1 className="mb-8 text-5xl font-bold">Admin Upload Page</h1>
+
+        <div className="space-y-5">
+          <input
+            type="file"
+            accept=".xlsx,.xls"
+            onChange={handleFileChange}
+            disabled={isBusy}
+            className="block w-full rounded-md border p-4 text-lg disabled:cursor-not-allowed disabled:bg-gray-100"
+          />
+
+          <button
+            onClick={handleUpload}
+            disabled={!selectedFile || isBusy}
+            className="rounded-md bg-black px-6 py-4 text-xl font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {uploadState === "parsing"
+              ? "Reading file..."
+              : uploadState === "uploading"
+              ? "Uploading..."
+              : uploadState === "processing"
+              ? "Processing..."
+              : "Upload File"}
+          </button>
+
+          <div className="flex items-center justify-between">
+            <div
+              className={`inline-flex rounded-full border px-3 py-1 text-sm font-medium capitalize ${statusBadgeClass}`}
+            >
+              Status: {uploadState}
+            </div>
+            <div className="text-sm font-medium text-gray-700">{progress}%</div>
+          </div>
+
+          <div>
+            <div className="mb-2 text-sm text-gray-700">{statusText}</div>
+            <div className="h-4 w-full overflow-hidden rounded-full bg-gray-200">
+              <div
+                className={`h-full transition-all duration-300 ${progressBarClass}`}
+                style={{ width: `${progress}%` }}
+              />
+            </div>
+          </div>
+
+          {resultText && (
+            <div className="rounded-md border border-green-200 bg-green-50 p-4 text-lg text-green-800">
+              {resultText}
+            </div>
+          )}
+
+          {uploadState === "error" && (
+            <div className="rounded-md border border-red-200 bg-red-50 p-4 text-lg text-red-700">
+              {statusText}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

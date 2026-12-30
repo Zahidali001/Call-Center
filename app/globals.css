@@ -1,0 +1,106 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f4f7fc;
+  --foreground: #0f172a;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background:
+    radial-gradient(circle at 100% 0%, rgba(37, 99, 235, 0.1), transparent 28%),
+    radial-gradient(circle at 0% 100%, rgba(6, 182, 212, 0.08), transparent 24%),
+    var(--background);
+  color: var(--foreground);
+  font-family: var(--font-geist-sans), Arial, Helvetica, sans-serif;
+}
+
+::selection {
+  background: rgba(37, 99, 235, 0.2);
+  color: #0f1c38;
+}
+
+@layer components {
+  button[class~="bg-black"],
+  a[class~="bg-black"],
+  button[class~="bg-slate-900"],
+  a[class~="bg-slate-900"],
+  button[class~="bg-slate-950"],
+  a[class~="bg-slate-950"],
+  button[class~="bg-blue-600"]:not(:disabled),
+  a[class~="bg-blue-600"] {
+    background-image: linear-gradient(90deg, #101d43, #1759ec);
+    box-shadow: 0 8px 18px rgba(30, 64, 175, 0.16);
+  }
+
+  button[class~="bg-black"]:hover,
+  a[class~="bg-black"]:hover,
+  button[class~="bg-slate-900"]:hover,
+  a[class~="bg-slate-900"]:hover,
+  button[class~="bg-slate-950"]:hover,
+  a[class~="bg-slate-950"]:hover,
+  button[class~="bg-blue-600"]:not(:disabled):hover,
+  a[class~="bg-blue-600"]:hover {
+    filter: brightness(1.08);
+  }
+}
+
+.portal-metric-card {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid #d7e5f6;
+  border-radius: 22px;
+  background: linear-gradient(145deg, #ffffff 0%, #fbfdff 54%, #eff6ff 100%);
+  box-shadow: 0 10px 28px rgba(22, 55, 105, 0.07);
+  transition: transform 180ms ease, box-shadow 180ms ease, border-color 180ms ease;
+}
+
+.portal-metric-card::before {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: linear-gradient(90deg, #101d43, #123b85 52%, #1759ec);
+  content: "";
+}
+
+.portal-metric-card::after {
+  position: absolute;
+  top: -42px;
+  right: -34px;
+  width: 118px;
+  height: 118px;
+  border-radius: 999px;
+  background: rgba(96, 165, 250, 0.12);
+  content: "";
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.portal-metric-card:hover {
+  border-color: #b7cfee;
+  box-shadow: 0 16px 36px rgba(22, 55, 105, 0.12);
+  transform: translateY(-2px);
+}
+
+.portal-metric-card--active {
+  border-color: #93c5fd;
+  background: linear-gradient(145deg, #ffffff 0%, #eff6ff 100%);
+}
+
+.portal-metric-icon {
+  position: relative;
+  z-index: 1;
+  border: 1px solid #dce8f7;
+  background: linear-gradient(145deg, #fafdff, #eaf3ff);
+  box-shadow: 0 6px 14px rgba(37, 99, 235, 0.1);
+}
+
+.portal-metric-card--compact {
+  border-radius: 18px;
+}
